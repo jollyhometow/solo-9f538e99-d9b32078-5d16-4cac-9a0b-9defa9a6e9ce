@@ -29,9 +29,11 @@ Flask HTTP API 驱动的本地演练模型，便于备份程序分批扫描共�
 from __future__ import annotations
 
 import base64
+import errno
 import json
 import os
 import shutil
+import signal
 import struct
 import threading
 import time
@@ -114,6 +116,103 @@ DEFAULT_PAGE_SIZE = 2
 MAX_PAGE_SIZE = 8
 MAX_READ_BYTES = 4 * 1024 * 1024
 
+# ---------------------------------------------------------------------------
+# RENAME 覆盖事务与故障注入（可靠性演练）
+# ---------------------------------------------------------------------------
+# 覆盖式 rename（b -> c，且 c 已存在）在真实文件系统上是一次原子替换：
+# os.rename 成功的瞬间，旧目标 c 的目录项即被源 b 的 inode 取代。若随后的
+# 目录代际 meta.json 写盘失败/进程退出，朴素实现会留下“名字已换、旧 c 已丢、
+# 代际未提交”的撕裂状态。这里用 write-ahead 事务把 rename 包成可回滚、可恢复
+# 的序列：
+#
+#   prepared      建事务目录 + tx.json（记录 src/dst 的 dev/ino 与目标代际）
+#   backup        对旧目标做硬链接备份 dst-old（同 inode，回滚后句柄不变）
+#   swapped       os.rename(src, dst) 完成（覆盖已落盘），tx.json 记录该相位
+#   committed     meta.json 新代际 durable 落盘、内存代际推进、清理事务目录
+#
+# 任意提交前失败 -> 在线回滚（c/b 各自回到原名、原 inode、原正文）；
+# 进程在任意相位退出 -> 下次启动 _recover_rename_tx() 按磁盘实况收敛到
+# “改名前状态”或“完整覆盖结果”二者之一，绝不保留中间态。
+TX_DIRNAME = "rename_tx"
+TX_FILE = "tx.json"
+TX_BACKUP_NAME = "dst-old"
+
+CRASH_POINT_BACKUP = "after_backup"   # 旧目标已硬链备份、源尚未改名时退出
+CRASH_POINT_SWAP = "after_swap"       # 覆盖 rename 已落盘、代际提交前退出
+CRASH_POINT_COMMIT = "after_commit"   # 代际已落盘、事务清理前退出
+VALID_CRASH_POINTS = (CRASH_POINT_BACKUP, CRASH_POINT_SWAP, CRASH_POINT_COMMIT)
+
+
+class FaultInjector:
+    """演练专用故障开关（内存态，进程重启自动解除武装）。
+
+    仅用于本地演练台的“代际写盘失败 / 中途退出”自测与网页演示；可通过环境
+    变量 ``NFS_ENABLE_FAULTS=0`` 完全关闭调试接口。
+    """
+
+    def __init__(self, enabled: bool = True) -> None:
+        self.enabled = bool(enabled)
+        self._lock = threading.Lock()
+        self.meta_write_fail_once = False
+        self.crash_point: str | None = None
+
+    def status(self) -> dict[str, Any]:
+        with self._lock:
+            return {
+                "enabled": self.enabled,
+                "meta_write_fail_once": self.meta_write_fail_once,
+                "crash_point": self.crash_point,
+                "valid_crash_points": list(VALID_CRASH_POINTS),
+            }
+
+    def configure(self, body: dict[str, Any]) -> dict[str, Any]:
+        if not self.enabled:
+            raise SimHttpError(404, "故障注入未启用（NFS_ENABLE_FAULTS=0）", NFS3ERR_NOTSUPP)
+        with self._lock:
+            if body.get("clear"):
+                self.meta_write_fail_once = False
+                self.crash_point = None
+            if "meta_write_fail_once" in body:
+                self.meta_write_fail_once = bool(body.get("meta_write_fail_once"))
+            if "crash" in body:
+                point = body.get("crash")
+                if point in (None, "", "none"):
+                    self.crash_point = None
+                else:
+                    if point not in VALID_CRASH_POINTS:
+                        raise SimHttpError(
+                            400,
+                            f"未知崩溃点 {point!r}，可选 {list(VALID_CRASH_POINTS)}",
+                            NFS3ERR_INVAL,
+                        )
+                    self.crash_point = str(point)
+        return self.status()
+
+    def consume_meta_write_fault(self) -> bool:
+        """一次性消费“meta 写盘失败”开关；返回本次是否应注入写盘故障。"""
+        with self._lock:
+            armed = self.meta_write_fail_once
+            self.meta_write_fail_once = False
+            return armed
+
+    def maybe_crash(self, point: str) -> None:
+        """到达指定事务相位且崩溃开关已武装时，立即 SIGKILL 自身。
+
+        不发送任何 HTTP 回包，模拟服务中途退出；事务已落盘的相位由重启恢复处理。
+        """
+        if not self.enabled:
+            return
+        with self._lock:
+            armed = self.crash_point == point
+            if armed:
+                self.crash_point = None
+        if armed:
+            # SIGKILL 不可捕获；os._exit 仅为极端情况下的兜底。
+            try:
+                os.kill(os.getpid(), signal.SIGKILL)
+            finally:
+                os._exit(137)
+
 
 class NfsError(Exception):
     """NFS 过程级错误：RPC 本身成功，NFS 回复携带非 0 status（如 BAD_COOKIE）。"""
@@ -127,10 +226,17 @@ class NfsError(Exception):
 class SimHttpError(Exception):
     """Web/操作级错误：映射为合适的 HTTP 状态码，同时携带 NFS 状态码。"""
 
-    def __init__(self, http_status: int, message: str, nfs_status: int = NFS3ERR_INVAL):
+    def __init__(
+        self,
+        http_status: int,
+        message: str,
+        nfs_status: int = NFS3ERR_INVAL,
+        extra: dict[str, Any] | None = None,
+    ):
         super().__init__(message)
         self.http_status = http_status
         self.nfs_status = nfs_status
+        self.extra = extra or {}
 
 
 def now_iso() -> str:
@@ -258,8 +364,14 @@ class NfsSim:
 
         self.meta_path = self.state_dir / "meta.json"
         self.events_path = self.state_dir / "events.jsonl"
+        self.tx_root = self.state_dir / TX_DIRNAME
         self.state_dir.mkdir(parents=True, exist_ok=True)
         self.export_dir.mkdir(parents=True, exist_ok=True)
+
+        faults_enabled = os.environ.get("NFS_ENABLE_FAULTS", "1").strip().lower() not in (
+            "0", "false", "no", "off",
+        )
+        self.faults = FaultInjector(enabled=faults_enabled)
 
         self.dir_version = 0
         self._load_meta()
@@ -267,6 +379,10 @@ class NfsSim:
         self.snapshots: dict[int, Snapshot] = {}
         self.snap_seq = 0
         self.events: deque[dict[str, Any]] = deque(maxlen=120)
+
+        # 启动恢复：先收敛上次进程中途退出遗留的 RENAME 事务，保证数据卷上
+        # 只会是“改名前状态”或“完整覆盖结果”，不存在中间撕裂态。
+        self._recover_rename_tx()
 
         # 首次启动：导出目录为空则播种 a/b/c/d；并让代际号离开 0。
         if not any(self.export_dir.iterdir()):
@@ -280,6 +396,7 @@ class NfsSim:
             "state_dir": str(self.state_dir),
             "seed_dir": str(self.seed_dir),
             "dir_version": self.dir_version,
+            "fault_injection_enabled": self.faults.enabled,
         })
 
     # ------------------------------------------------------------------ state
@@ -290,22 +407,190 @@ class NfsSim:
         except (FileNotFoundError, json.JSONDecodeError, ValueError):
             self.dir_version = 0
 
-    def _persist_meta(self) -> None:
-        tmp = self.meta_path.with_suffix(".json.tmp")
-        tmp.write_text(
-            json.dumps({"dir_version": self.dir_version}, ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
-        os.replace(tmp, self.meta_path)
+    def _write_meta_file(self, version: int) -> None:
+        """把目录代际原子落盘（tmp + fsync + rename + 目录 fsync）。
 
-    def _bump_version(self, reason: str, extra: dict[str, Any] | None = None) -> int:
-        self.dir_version += 1
-        self._persist_meta()
+        故障注入开关武装时，这里抛出模拟的 EIO，且不会改动既有 meta.json，
+        从而可确定性复现“目录代际写盘失败”。
+        """
+        if self.faults.consume_meta_write_fault():
+            raise OSError(
+                errno.EIO,
+                "注入故障：目录代际 meta.json 写盘失败（fault=meta_write_fail_once）",
+            )
+        tmp = self.meta_path.with_suffix(".json.tmp")
+        payload = json.dumps({"dir_version": int(version)}, ensure_ascii=False, indent=2)
+        with open(tmp, "w", encoding="utf-8") as fh:
+            fh.write(payload)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, self.meta_path)
+        # fsync 状态目录，保证 rename 后的 meta.json 目录项也落盘。
+        try:
+            dfd = os.open(self.state_dir, os.O_RDONLY)
+            try:
+                os.fsync(dfd)
+            finally:
+                os.close(dfd)
+        except OSError:
+            pass
+
+    def _persist_meta(self) -> None:
+        self._write_meta_file(self.dir_version)
+
+    def _commit_version(
+        self, new_version: int, reason: str, extra: dict[str, Any] | None = None
+    ) -> int:
+        """先 durable 写 meta.json，成功后才推进内存代际并追加事件。
+
+        这样写盘失败时 ``self.dir_version`` 保持旧值，旧 strict 游标 verifier
+        仍然匹配——配合 rename 事务回滚即可保证“改名失败后旧游标照常续读”。
+        """
+        self._write_meta_file(new_version)
+        self.dir_version = int(new_version)
         detail = {"reason": reason, "dir_version": self.dir_version}
         if extra:
             detail.update(extra)
-        self._append_event("version", f"目录代际 +1 -> {self.dir_version}（{reason}）", detail)
+        self._append_event(
+            "version", f"目录代际 +1 -> {self.dir_version}（{reason}）", detail
+        )
         return self.dir_version
+
+    def _bump_version(self, reason: str, extra: dict[str, Any] | None = None) -> int:
+        return self._commit_version(self.dir_version + 1, reason, extra)
+
+    # ------------------------------------------------- rename tx / recovery
+    def _write_tx(self, tx_dir: Path, record: dict[str, Any]) -> None:
+        """原子写事务记录（tmp + replace），崩溃后要么读到旧相位要么读到新相位。"""
+        tx_dir.mkdir(parents=True, exist_ok=True)
+        tmp = tx_dir / f"{TX_FILE}.tmp"
+        tmp.write_text(
+            json.dumps(record, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+        os.replace(tmp, tx_dir / TX_FILE)
+
+    @staticmethod
+    def _inode_of(path: Path) -> int | None:
+        try:
+            return os.stat(path).st_ino
+        except OSError:
+            return None
+
+    def _restore_dst_after_failure(
+        self, rec: dict[str, Any], tx_dir: Path
+    ) -> list[str]:
+        """尽力把一次失败/中断的覆盖 rename 还原到改名前状态。
+
+        - 源 b 的 inode 在交换后位于 dst(c)：先把它 rename 回 src(b)；
+        - 旧目标 c 的 inode 由事务目录里的硬链接备份 dst-old 保留：把备份
+          rename/replace 回 dst(c)，inode/句柄与改名前完全一致。
+        返回执行过的恢复动作描述列表。
+        """
+        actions: list[str] = []
+        src = self._path_for(rec["src"])
+        dst = self._path_for(rec["dst"])
+        backup = tx_dir / TX_BACKUP_NAME
+        src_ino = rec.get("src_ino")
+        dst_ino = rec.get("dst_ino")
+
+        # 1) 若源 inode 此刻停在目标名上，先把它移回源名（撤销交换的 src->dst 半程）。
+        if self._inode_of(dst) == src_ino and self._inode_of(src) != src_ino:
+            os.rename(dst, src)
+            actions.append(f"已把源 inode {src_ino} 从 {rec['dst']} 移回 {rec['src']}")
+
+        # 2) 把旧目标 inode 的备份还原到目标名。
+        dst_now = self._inode_of(dst)
+        backup_ino = self._inode_of(backup)
+        if dst_ino is not None and dst_now != dst_ino:
+            if backup_ino == dst_ino:
+                os.replace(backup, dst)
+                actions.append(
+                    f"已用硬链接备份把旧目标 {rec['dst']} 的 inode {dst_ino} 还原（句柄不变）"
+                )
+            elif backup.exists():
+                # 跨文件系统降级为拷贝备份：内容可还原，但 inode/句柄会变。
+                shutil.copyfile(backup, dst)
+                actions.append(
+                    f"备份为拷贝模式，已还原 {rec['dst']} 正文（注意：inode/句柄为新值）"
+                )
+            else:
+                raise OSError(
+                    errno.EIO,
+                    f"事务回滚失败：{rec['dst']} 的旧 inode {dst_ino} 备份不存在，"
+                    "且目标名当前不是该 inode",
+                )
+        elif dst_now == dst_ino and backup.exists():
+            # 目标本来就还是旧 inode（崩溃在备份阶段、交换之前），仅需丢弃备份链接。
+            actions.append(f"{rec['dst']} 仍为原 inode {dst_ino}，无需还原")
+        return actions
+
+    def _recover_rename_tx(self) -> list[dict[str, Any]]:
+        """启动时恢复所有未完成的 RENAME 事务，使数据卷收敛到两种合法状态之一。"""
+        recovered: list[dict[str, Any]] = []
+        if not self.tx_root.is_dir():
+            return recovered
+        for tx_dir in sorted(self.tx_root.iterdir()):
+            if not tx_dir.is_dir():
+                continue
+            rec_path = tx_dir / TX_FILE
+            try:
+                rec = json.loads(rec_path.read_text(encoding="utf-8"))
+            except (FileNotFoundError, json.JSONDecodeError, OSError) as exc:
+                self._append_event(
+                    "recovery",
+                    f"发现无法解析的 rename 事务目录 {tx_dir.name}：{exc}；保守清理",
+                    {"tx_dir": str(tx_dir)},
+                )
+                shutil.rmtree(tx_dir, ignore_errors=True)
+                continue
+            try:
+                action = self._recover_one_tx(tx_dir, rec)
+                recovered.append({"op_id": rec.get("op_id"), "action": action})
+                self._append_event(
+                    "recovery",
+                    f"启动恢复 RENAME 事务 {rec.get('op_id', tx_dir.name)}：{action}",
+                    {"rec": rec, "action": action},
+                )
+            except Exception as exc:  # noqa: BLE001 - 恢复失败也要记录，避免阻断启动
+                self._append_event(
+                    "recovery",
+                    f"RENAME 事务 {rec.get('op_id', tx_dir.name)} 恢复异常：{exc}",
+                    {"rec": rec, "error": str(exc)},
+                )
+            finally:
+                shutil.rmtree(tx_dir, ignore_errors=True)
+        return recovered
+
+    def _recover_one_tx(self, tx_dir: Path, rec: dict[str, Any]) -> str:
+        src = self._path_for(rec["src"])
+        dst = self._path_for(rec["dst"])
+        src_ino = rec.get("src_ino")
+        dst_ino = rec.get("dst_ino")
+        dst_now = self._inode_of(dst)
+        src_now = self._inode_of(src)
+        swapped = dst_now is not None and src_ino is not None and dst_now == src_ino
+
+        if swapped:
+            # 磁盘上覆盖结果已经成立（源 inode 已在目标名下）-> 向前完成提交：
+            # 把目标代际 durable 补上，然后清理备份（旧目标 inode 随之不可解析 -> STALE）。
+            new_version = int(rec.get("new_version", self.dir_version + 1))
+            if self.dir_version < new_version:
+                self._write_meta_file(new_version)
+                self.dir_version = new_version
+            return (
+                f"roll-forward：{rec['src']}->{rec['dst']} 的覆盖已在磁盘生效"
+                f"（{rec['dst']} inode={dst_now} 即源 inode），代际补齐为 {self.dir_version}；"
+                "完整覆盖结果成立，旧目标句柄将返回 NFS3ERR_STALE"
+            )
+
+        # 交换未生效或回滚半途中断 -> 向后回滚到改名前状态。
+        actions = self._restore_dst_after_failure(rec, tx_dir)
+        if src_now != src_ino and self._inode_of(src) != src_ino:
+            raise OSError(
+                errno.EIO,
+                f"恢复后源 {rec['src']} inode={self._inode_of(src)} 与事务记录 {src_ino} 不符",
+            )
+        return "rollback：" + "；".join(actions) + "；两份文件恢复原名/原句柄/原正文"
 
     def _append_event(self, kind: str, message: str, detail: dict[str, Any] | None = None) -> None:
         evt = {"ts": now_iso(), "kind": kind, "message": message, "detail": detail or {}}
@@ -717,30 +1002,205 @@ class NfsSim:
             src_path = self._path_for(src)
             dst_path = self._path_for(dst)
             if not src_path.exists() and not src_path.is_symlink():
-                raise SimHttpError(404, f"改名源 {src!r} 不存在", NFS3ERR_NOENT)
-            if dst_path.exists() or dst_path.is_symlink():
-                if not overwrite:
-                    raise SimHttpError(
-                        409, f"目标名 {dst!r} 已存在（NFS3ERR_EXIST）；如需覆盖请显式 overwrite=true",
-                        NFS3ERR_EXIST,
-                    )
+                raise SimHttpError(
+                    404, f"改名源 {src!r} 不存在（NFS3ERR_NOENT）", NFS3ERR_NOENT
+                )
+
+            dst_exists = dst_path.exists() or dst_path.is_symlink()
+            if dst_exists and not overwrite:
+                dst_st = os.stat(dst_path)
+                raise SimHttpError(
+                    409,
+                    f"目标名 {dst!r} 已存在（NFS3ERR_EXIST=17）；"
+                    "覆盖改名是显式操作，请在网页勾选「允许覆盖目标」或传 overwrite=true。"
+                    "未显式授权时不会改动目标文件。",
+                    NFS3ERR_EXIST,
+                    extra={
+                        "overwrite_required": True,
+                        "src": src,
+                        "dst": dst,
+                        "dst_handle": encode_fh(dst_st.st_dev, dst_st.st_ino),
+                        "dst_fileid": dst_st.st_ino,
+                        "nfs_status": NFS3ERR_EXIST,
+                    },
+                )
+
             src_st = os.stat(src_path)
-            src_fh = encode_fh(src_st.st_dev, src_st.st_ino)
-            os.rename(src_path, dst_path)
-            self._bump_version("rename", {"src": src, "dst": dst, "fh": src_fh, "fileid": src_st.st_ino})
-            dst_st = os.stat(dst_path)
-            return {
-                "ok": True,
-                "op": "RENAME",
+            src_dev, src_ino = src_st.st_dev, src_st.st_ino
+            src_fh = encode_fh(src_dev, src_ino)
+            dst_old_fh = None
+            dst_old_ino = None
+            backup_mode = None
+            if dst_exists:
+                dst_st = os.stat(dst_path)
+                dst_dev, dst_old_ino = dst_st.st_dev, dst_st.st_ino
+                dst_old_fh = encode_fh(dst_dev, dst_old_ino)
+
+            op_id = uuid.uuid4().hex
+            tx_dir = self.tx_root / op_id
+            tx_dir.mkdir(parents=True, exist_ok=True)
+            record: dict[str, Any] = {
+                "op_id": op_id,
+                "kind": "rename-overwrite" if dst_exists else "rename",
                 "src": src,
                 "dst": dst,
+                "src_dev": src_dev,
+                "src_ino": src_ino,
+                "dst_dev": (os.stat(dst_path).st_dev if dst_exists else None),
+                "dst_ino": dst_old_ino,
+                "overwrite": bool(dst_exists),
+                "backup_mode": None,
+                "base_version": self.dir_version,
+                "new_version": self.dir_version + 1,
+                "phase": "prepared",
+                "created_at": now_iso(),
+            }
+            self._write_tx(tx_dir, record)
+
+            try:
+                # 相位 1：覆盖场景先硬链接备份旧目标 inode（回滚后句柄/正文原样保留）。
+                if dst_exists:
+                    backup_path = tx_dir / TX_BACKUP_NAME
+                    try:
+                        os.link(dst_path, backup_path)
+                        backup_mode = "link"
+                    except OSError as exc:
+                        if exc.errno in (errno.EXDEV, errno.EPERM, errno.ENOSYS, errno.EACCES):
+                            # 状态目录与导出目录不在同一文件系统等降级情形：
+                            # 退化为拷贝备份（可还原正文，但回滚后目标是新 inode/新句柄）。
+                            shutil.copy2(dst_path, backup_path)
+                            backup_mode = "copy"
+                        else:
+                            raise
+                    record["backup_mode"] = backup_mode
+                    record["phase"] = "backup"
+                    self._write_tx(tx_dir, record)
+                    self.faults.maybe_crash(CRASH_POINT_BACKUP)
+
+                # 相位 2：真正的目录项交换（Linux rename 对已存在文件是原子替换）。
+                os.rename(src_path, dst_path)
+                record["phase"] = "swapped"
+                self._write_tx(tx_dir, record)
+                self.faults.maybe_crash(CRASH_POINT_SWAP)
+
+                # 相位 3：目录代际 durable 提交。写盘失败会抛 OSError，
+                # 此时内存代际尚未推进，下面的 except 会在线回滚整个改名。
+                self._commit_version(
+                    record["new_version"],
+                    "rename",
+                    {
+                        "src": src,
+                        "dst": dst,
+                        "fh": src_fh,
+                        "fileid": src_ino,
+                        "overwrite": bool(dst_exists),
+                        "op_id": op_id,
+                        "replaced_dst_fileid": dst_old_ino,
+                        "replaced_dst_handle": dst_old_fh,
+                    },
+                )
+                self.faults.maybe_crash(CRASH_POINT_COMMIT)
+
+                record["phase"] = "committed"
+                self._write_tx(tx_dir, record)
+            except BaseException as exc:
+                # 任何提交前失败（含注入的 meta 写盘失败）：在线回滚到改名前。
+                rollback_actions: list[str] = []
+                try:
+                    rollback_actions = self._restore_dst_after_failure(record, tx_dir)
+                except Exception as rb_exc:  # noqa: BLE001
+                    self._append_event(
+                        "recovery",
+                        f"rename {src}->{dst} 失败后在线回滚又出错：{rb_exc}；"
+                        "遗留事务将在下次启动时由恢复流程处理",
+                        {"op_id": op_id, "error": str(rb_exc)},
+                    )
+                finally:
+                    shutil.rmtree(tx_dir, ignore_errors=True)
+                self._append_event(
+                    "rename-failed",
+                    f"RENAME {src} -> {dst} 失败并已回滚（op={op_id}）：{exc}；"
+                    + ("；".join(rollback_actions) or "交换未发生"),
+                    {
+                        "op_id": op_id,
+                        "src": src,
+                        "dst": dst,
+                        "error": str(exc),
+                        "rolled_back": True,
+                        "rollback_actions": rollback_actions,
+                        "dir_version": self.dir_version,
+                    },
+                )
+                raise SimHttpError(
+                    500,
+                    f"RENAME {src} -> {dst} 失败：{exc}。事务已回滚，"
+                    f"{src} 与 {dst} 各自保留原名、原句柄（inode）与正文，"
+                    "旧 strict 游标仍可续读；请检查状态卷写盘后重试。",
+                    NFS3ERR_IO,
+                    extra={
+                        "rolled_back": True,
+                        "op_id": op_id,
+                        "src": src,
+                        "dst": dst,
+                        "fault": type(exc).__name__,
+                        "rollback_actions": rollback_actions,
+                        "dir_version": self.dir_version,
+                    },
+                ) from exc
+
+            # 相位 4：提交完成，清理事务目录（硬链接备份随之删除，旧目标 inode
+            # 在导出目录中彻底不可解析 -> 其句柄 READ 返回 NFS3ERR_STALE）。
+            shutil.rmtree(tx_dir, ignore_errors=True)
+            dst_st = os.stat(dst_path)
+            dst_fh = encode_fh(dst_st.st_dev, dst_st.st_ino)
+            result: dict[str, Any] = {
+                "ok": True,
+                "op": "RENAME",
+                "op_id": op_id,
+                "src": src,
+                "dst": dst,
+                "overwrite": bool(dst_exists),
+                "backup_mode": backup_mode,
                 "old_handle": src_fh,
-                "handle_after_rename": encode_fh(dst_st.st_dev, dst_st.st_ino),
-                "handle_unchanged": encode_fh(dst_st.st_dev, dst_st.st_ino) == src_fh,
+                "handle_after_rename": dst_fh,
+                "handle_unchanged": dst_fh == src_fh,
                 "dst_entry": self._entry_dict(dst, None, dst_st),
                 "dir_version": self.dir_version,
-                "message": f"已改名 {src} -> {dst}；inode/句柄不变，目录代际 -> {self.dir_version}",
+                "rolled_back": False,
+                "message": (
+                    f"已{'覆盖' if dst_exists else ''}改名 {src} -> {dst}；"
+                    f"源 inode/句柄不变（{src_fh[:24]}…），目录代际 -> {self.dir_version}"
+                ),
             }
+            if dst_exists:
+                result["replaced_target"] = {
+                    "name": dst,
+                    "old_handle": dst_old_fh,
+                    "old_fileid": dst_old_ino,
+                    "handle_read_after": "NFS3ERR_STALE",
+                    "note": (
+                        f"目标 {dst!r} 原 inode {dst_old_ino} 已被源 inode {src_ino} 原子替换；"
+                        "事务备份清理后，原目标句柄在导出目录中找不到 (dev,ino)，"
+                        "READ 返回 NFS3ERR_STALE(70)"
+                    ),
+                }
+                self._append_event(
+                    "rename",
+                    f"覆盖改名成功 {src} -> {dst}（op={op_id}）："
+                    f"源句柄在 {dst} 名下读到源正文；原目标 inode {dst_old_ino} 句柄 -> STALE；"
+                    f"目录代际 -> {self.dir_version}",
+                    {
+                        "op_id": op_id,
+                        "src": src,
+                        "dst": dst,
+                        "src_fh": src_fh,
+                        "src_fileid": src_ino,
+                        "replaced_dst_handle": dst_old_fh,
+                        "replaced_dst_fileid": dst_old_ino,
+                        "dir_version": self.dir_version,
+                    },
+                )
+            return result
 
     def create_file(self, name: str, content: str, encoding: str = "utf-8") -> dict[str, Any]:
         with self.lock:

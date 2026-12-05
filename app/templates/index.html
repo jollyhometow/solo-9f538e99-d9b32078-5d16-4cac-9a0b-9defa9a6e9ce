@@ -95,14 +95,24 @@
     <p class="hint">所有操作都作用于服务器上的真实导出目录（Docker 命名卷 / 本地 <code>.runtime/export</code>）。</p>
 
     <form id="form-rename" class="op-form">
-      <h3>改名 RENAME（b → 0-b）</h3>
+      <h3>改名 RENAME（覆盖演示：b → c）</h3>
       <div class="form-row">
         <input id="rename-src" value="b" required>
         <span class="arrow">→</span>
-        <input id="rename-dst" value="0-b" required>
+        <input id="rename-dst" value="c" required>
         <button class="btn warn" type="submit">执行改名</button>
       </div>
-      <p class="hint">rename 只改目录项：inode、fileid、文件句柄不变，目录代际 +1。</p>
+      <label class="check-line" id="rename-overwrite-label">
+        <input type="checkbox" id="rename-overwrite">
+        <span>明确允许<strong>覆盖已存在的目标</strong>（overwrite=true）：<code>b</code> 原子替换 <code>c</code>，
+          源句柄在 <code>c</code> 名下读到 b 正文；原 <code>c</code> 的旧句柄随后返回
+          <code>NFS3ERR_STALE(70)</code>，旧 strict 游标返回 <code>NFS3ERR_BAD_COOKIE(10003)</code>。
+          不勾选时目标已存在会被 <strong>HTTP 409 / NFS3ERR_EXIST(17)</strong> 拒绝，两个文件都不动。</span>
+      </label>
+      <p class="hint">事务化 RENAME：先硬链接备份旧目标 inode → 原子改名 → 目录代际 meta.json  durable 提交；
+        代际写盘失败会自动回滚（两份文件原名/句柄/正文不变，旧游标照常续读），进程中途退出则在重启时按事务日志收敛到
+        「改名前」或「完整覆盖」。详见下方「可靠性演练」卡。</p>
+      <div id="rename-feedback" class="op-feedback" aria-live="polite"></div>
     </form>
 
     <form id="form-create" class="op-form">
@@ -135,8 +145,62 @@
         <button class="btn primary" id="btn-run-selected">按当前策略执行</button>
         <button class="btn success" id="btn-run-dual">双策略对照（严格 + 快照）</button>
       </div>
+      <div class="scenario-box" style="margin-top:10px">
+        <h3 style="margin-top:2px">🛡️ 覆盖改名可靠性专项（b → c）</h3>
+        <p class="hint">重置后自动核对：不勾覆盖被 409 闸门拒绝 → 显式覆盖成功 → 源句柄读源正文 →
+          原 c 句柄 STALE → 旧 strict 游标 BAD_COOKIE → 目录列表 [a, c, d]。</p>
+        <div class="form-row">
+          <button class="btn warn" id="btn-run-overwrite">🧪 执行覆盖改名专项核对</button>
+        </div>
+      </div>
       <div id="timeline" class="timeline"></div>
     </div>
+  </section>
+
+  <!-- ===================== 右列：可靠性 / 故障注入 ===================== -->
+  <section class="card" id="reliability-card">
+    <div class="card-head">
+      <h2>②b 覆盖事务 · 故障注入 · 重启恢复</h2>
+      <button class="btn ghost small" id="btn-fault-refresh">刷新故障状态</button>
+    </div>
+    <p class="hint">
+      本卡用于复现题目要求的三类可靠性自测。故障开关只保存在服务进程内存中，重启后自动解除；
+      调试接口可用环境变量 <code>NFS_ENABLE_FAULTS=0</code> 关闭。
+      数据与事务日志都在 Docker 命名卷 <code>/data</code>（本地为 <code>NFS_STATE_DIR</code>）。
+    </p>
+    <div class="fault-status" id="fault-status">故障状态加载中…</div>
+
+    <div class="fault-grid">
+      <div class="fault-item">
+        <h3>① 代际写盘失败（自动回滚）</h3>
+        <p class="hint">武装后，下一次 <code>rename</code> 提交 <code>meta.json</code> 代际时注入 EIO。
+          服务返回 500 且 <code>rolled_back=true</code>；b/c 的名字、句柄、正文原样保留，旧 strict 游标照常续读。</p>
+        <div class="form-row">
+          <button class="btn danger" id="btn-arm-meta-fail">武装：下次代际写盘失败</button>
+          <button class="btn ghost small" id="btn-fault-clear">解除全部武装</button>
+        </div>
+      </div>
+      <div class="fault-item">
+        <h3>② 服务中途退出（无回包 → 重启收敛）</h3>
+        <p class="hint">选择崩溃相位并武装，然后在上方改名表单执行 <code>b → c</code>（勾选覆盖）。
+          进程在该相位立即被 SIGKILL，浏览器收到连接中断；容器/服务重启时启动恢复会把事务收敛为
+          「改名前」（after_backup）或「完整覆盖」（after_swap / after_commit）。</p>
+        <div class="form-row">
+          <select id="crash-point" aria-label="崩溃相位">
+            <option value="after_backup">after_backup（备份后、交换前 → 恢复为改名前）</option>
+            <option value="after_swap" selected>after_swap（覆盖落盘后、代际提交前 → 恢复为完整覆盖）</option>
+            <option value="after_commit">after_commit（代际已提交、清理前 → 完整覆盖）</option>
+          </select>
+          <button class="btn danger" id="btn-arm-crash">武装崩溃相位</button>
+          <button class="btn primary small" id="btn-wait-health">等待服务恢复并刷新</button>
+        </div>
+      </div>
+    </div>
+    <p class="hint">
+      Docker Compose 下也可在宿主机执行 <code>docker compose restart web</code> 做整容器重启，
+      或运行无头专项脚本（含重启后结果核对）：<br>
+      <code>docker compose exec web python scripts/test_overwrite_rename.py --base-url http://127.0.0.1:8000 --out /data/覆盖改名实测.md</code>
+    </p>
   </section>
 
   <section class="card">

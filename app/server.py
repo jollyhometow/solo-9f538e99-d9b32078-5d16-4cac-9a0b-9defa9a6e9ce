@@ -144,7 +144,27 @@ def register_routes(app: Flask) -> None:
             )
             return jsonify(result)
         except SimHttpError as exc:
+            body = {"ok": False, "error": str(exc), "nfs_status": exc.nfs_status}
+            if exc.extra:
+                body.update(exc.extra)
+            return jsonify(body), exc.http_status
+
+    # ------------------------------------------------- drill fault injection
+    @app.get("/api/debug/faults")
+    def api_faults_get():
+        if not sim.faults.enabled:
+            return jsonify({"ok": False, "error": "故障注入未启用（NFS_ENABLE_FAULTS=0）"}), 404
+        return jsonify({"ok": True, "faults": sim.faults.status()})
+
+    @app.post("/api/debug/faults")
+    def api_faults_post():
+        if not sim.faults.enabled:
+            return jsonify({"ok": False, "error": "故障注入未启用（NFS_ENABLE_FAULTS=0）"}), 404
+        try:
+            status = sim.faults.configure(_body())
+        except SimHttpError as exc:
             return jsonify({"ok": False, "error": str(exc), "nfs_status": exc.nfs_status}), exc.http_status
+        return jsonify({"ok": True, "faults": status})
 
     @app.post("/api/ops/create")
     def api_create():

@@ -125,6 +125,27 @@ tr.row-bad-cookie { background: rgba(255,107,107,.12) !important; }
 
 .op-form { border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px 4px; margin-bottom: 12px; background: rgba(12,17,29,.45); }
 .op-form h3 { margin-top: 4px; }
+.check-line { display: flex; gap: 9px; align-items: flex-start; cursor: pointer; margin: 8px 0 4px;
+  border: 1px solid var(--line); border-radius: 9px; padding: 9px 11px; background: var(--panel-2); font-size: 12.5px; color: #d4ddf2; }
+.check-line input { width: auto; margin-top: 3px; accent-color: var(--warn); flex: none; }
+.check-line:has(input:checked) { border-color: var(--warn); background: rgba(240,179,94,.10); }
+.check-line code { font-size: 11px; }
+.op-feedback { margin: 6px 0 10px; font-size: 12.5px; }
+.op-feedback:empty { display: none; }
+.op-feedback .fb-box { border-radius: 9px; padding: 9px 12px; border: 1px solid var(--line); background: #0c111d; }
+.op-feedback .fb-box.ok { border-color: rgba(56,211,159,.55); background: rgba(56,211,159,.08); color: #a9f0d8; }
+.op-feedback .fb-box.err { border-color: rgba(255,107,107,.55); background: rgba(255,107,107,.09); color: #ffc4c4; }
+.op-feedback .fb-box.warn { border-color: rgba(240,179,94,.55); background: rgba(240,179,94,.09); color: #f6d9a8; }
+.op-feedback pre { margin: 6px 0 0; max-height: 220px; overflow: auto; background: #0b0f1a; border: 1px solid var(--line);
+  border-radius: 6px; padding: 6px 8px; font-family: var(--mono); font-size: 11px; color: #c6d4f2; white-space: pre-wrap; }
+.fault-status { font-family: var(--mono); font-size: 12px; background: #0c111d; border: 1px dashed var(--line);
+  border-radius: 9px; padding: 8px 12px; margin: 8px 0 12px; color: #c6d4f2; white-space: pre-wrap; word-break: break-word; }
+.fault-status.armed { border-color: var(--danger); color: #ffb3b3; background: rgba(255,107,107,.08); }
+.fault-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+.fault-item { border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; background: rgba(12,17,29,.45); }
+.fault-item h3 { margin: 2px 0 6px; color: #ffd9a8; }
+.fault-item select { width: 100%; margin: 4px 0; font-size: 12px; }
+@media (max-width: 1200px) { .fault-grid { grid-template-columns: 1fr; } }
 .scenario-box { border: 1px solid #3a4d7a; border-radius: 10px; padding: 10px 12px; background: linear-gradient(180deg, rgba(91,140,255,.10), rgba(91,140,255,.03)); margin-top: 6px; }
 
 .timeline { margin-top: 10px; display: flex; flex-direction: column; gap: 8px; max-height: 520px; overflow: auto; }

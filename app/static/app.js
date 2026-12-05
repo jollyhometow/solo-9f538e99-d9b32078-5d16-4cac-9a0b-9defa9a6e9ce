@@ -37,9 +37,26 @@ async function api(path, options = {}) {
   let data = null;
   try { data = await resp.json(); } catch (_) { /* non-json */ }
   if (!resp.ok) {
-    throw new Error(data?.error || `HTTP ${resp.status} ${resp.statusText}`);
+    const err = new Error(data?.error || `HTTP ${resp.status} ${resp.statusText}`);
+    err.status = resp.status;
+    err.data = data;
+    throw err;
   }
   return data;
+}
+
+async function waitForHealth(timeoutMs = 60000) {
+  const deadline = Date.now() + timeoutMs;
+  let lastErr = null;
+  while (Date.now() < deadline) {
+    try {
+      const resp = await fetch("/api/health", { cache: "no-store" });
+      const h = await resp.json();
+      if (h && h.ok) return h;
+    } catch (e) { lastErr = e; }
+    await sleep(800);
+  }
+  throw lastErr || new Error("等待服务恢复超时");
 }
 
 async function rpcReadDirPlus(payload) {
@@ -262,6 +279,24 @@ async function refreshState() {
   }
 }
 
+/* ------------------------------------------------------------- fault panel */
+async function refreshFaults() {
+  const box = $("fault-status");
+  if (!box) return;
+  try {
+    const r = await api("/api/debug/faults");
+    const f = r.faults || {};
+    const armed = !!(f.meta_write_fail_once || f.crash_point);
+    box.classList.toggle("armed", armed);
+    box.textContent =
+      `enabled=${f.enabled} · meta_write_fail_once=${f.meta_write_fail_once} · crash_point=${f.crash_point || "（未武装）"}\n` +
+      `可选崩溃点：${(f.valid_crash_points || []).join(", ")}`;
+  } catch (e) {
+    box.classList.remove("armed");
+    box.textContent = `故障注入接口不可用：${e.message}（若服务以 NFS_ENABLE_FAULTS=0 启动则该卡停用）`;
+  }
+}
+
 /* ------------------------------------------------------------- timeline */
 function addTlStep(tl, title, kind = "info", body = "", payload = null) {
   const div = document.createElement("div");
@@ -455,6 +490,111 @@ function renderDualConclusion(tl, r1, r2) {
   tl.appendChild(div);
 }
 
+/* ------------------------------------------------- overwrite b->c drill */
+async function runOverwriteRound(tl) {
+  const checks = [];
+  const check = (name, ok, detail) => { checks.push({ name, ok, detail }); };
+
+  addTlStep(tl, "■ 覆盖改名可靠性专项：重置并准备 a/b/c/d", "info",
+    `场景 b → c（目标 c 已存在），每页 ${SC.page_size} 条，strict 代际游标`);
+  const resetRes = await api("/api/reset", { method: "POST", body: {} });
+  addTlStep(tl, "步骤 0 · POST /api/reset", "ok",
+    `已播种 ${resetRes.seeded.join(", ")}；dir_version=${resetRes.dir_version}；旧快照已清空`);
+  await sleep(80);
+
+  // 1) 首页 + 第二页：拿到旧 strict 成对游标与 b/c 句柄、原文
+  const p1Req = { cookie: 0, cookieverf: "", page_size: SC.page_size, policy: "strict" };
+  const p1 = await rpcReadDirPlus(p1Req);
+  scan.history = [{ req: p1Req, res: p1 }]; scan.viewIndex = 0; renderScanView();
+  const bEntry = p1.entries.find((e) => e.name === "b");
+  const fhB = bEntry.fh;
+  const oldCursorReq = { cookie: p1.next_cookie, cookieverf: p1.cookieverf, page_size: SC.page_size };
+  const p2 = await rpcReadDirPlus(oldCursorReq);
+  scan.history.push({ req: oldCursorReq, res: p2 }); scan.viewIndex = 1; renderScanView();
+  const cEntry = p2.entries.find((e) => e.name === "c");
+  const fhC = cEntry.fh;
+  const readB0 = await rpcRead(fhB);
+  const textB = readB0.text_utf8 || "";
+  const readC0 = await rpcRead(fhC);
+  const textC = readC0.text_utf8 || "";
+  check("前置：首页 [a,b]、旧游标第二页 [c,d]",
+    p1.ok && p2.ok && p2.entries.map((e) => e.name).join(",") === "c,d",
+    `p1=[${p1.entries.map((e) => e.name).join(",")}] p2=[${p2.entries.map((e) => e.name).join(",")}] verf=${p1.cookieverf}`);
+  check("前置：b 含原始标记、c 含 C-CONTENT",
+    textB.includes(SC.old_b_marker) && textC.includes("C-CONTENT-v1"),
+    `b 首行：${textB.split("\n")[0]}；c 首行：${textC.split("\n")[0]}`);
+  addTlStep(tl, "步骤 1 · 捕获旧 strict 游标与 b/c 句柄（变异前）", "info",
+    `旧成对游标 cookie=${oldCursorReq.cookie} + cookieverf=${oldCursorReq.cookieverf}（gen=${p1.dir_version}）\n` +
+    `fh_b=${fhB}\nfh_c=${fhC}`, { p1: { cookieverf: p1.cookieverf, entries: p1.entries.map((e) => e.name) }, p2 });
+
+  // 2) 不显式覆盖 -> 409 闸门，状态不变
+  let gateStatus = 0;
+  let gateData = null;
+  try {
+    await api("/api/ops/rename", { method: "POST", body: { src: "b", dst: "c" } });
+  } catch (e) { gateStatus = e.status || 0; gateData = e.data || {}; }
+  const gateOk = gateStatus === 409 && gateData.nfs_status === 17 && gateData.overwrite_required === true;
+  check("未勾选覆盖 → HTTP 409 / NFS3ERR_EXIST(17) 且要求显式 overwrite", gateOk,
+    `HTTP ${gateStatus}；${gateData.error || "意外成功"}`);
+  addTlStep(tl, "步骤 2 · 不带 overwrite 执行 b→c（明确覆盖选项的闸门）", gateOk ? "ok" : "bad",
+    gateOk ? "服务拒绝覆盖：409 NFS3ERR_EXIST，返回 overwrite_required=true；事务未创建"
+      : `意外结果 HTTP ${gateStatus}`, gateData);
+  const lbGate = await rpcLookup("b");
+  const lcGate = await rpcLookup("c");
+  check("409 闸门后 b/c 名字与句柄均不变",
+    lbGate.ok && lbGate.entry.fh === fhB && lcGate.ok && lcGate.entry.fh === fhC,
+    `lookup(b).fh==fh_b: ${lbGate.entry?.fh === fhB}；lookup(c).fh==fh_c: ${lcGate.entry?.fh === fhC}`);
+
+  // 3) 显式覆盖成功
+  const ren = await api("/api/ops/rename", {
+    method: "POST", body: { src: "b", dst: "c", overwrite: true },
+  });
+  check("显式 overwrite=true 覆盖成功，源句柄/inode 不变",
+    ren.ok === true && ren.overwrite === true && ren.handle_unchanged === true,
+    `dir_version=${ren.dir_version}；backup_mode=${ren.backup_mode}；op=${ren.op_id}`);
+  addTlStep(tl, "步骤 3 · 事务化覆盖 RENAME b → c（overwrite=true）", "warn",
+    `事务 ${ren.op_id}：硬链备份旧 c inode ${ren.replaced_target?.old_fileid} → 原子替换 → 代际提交 gen=${ren.dir_version}\n` +
+    `源句柄 ${ren.old_handle.slice(0, 24)}… 改名前后相同；旧目标句柄 ${ren.replaced_target?.old_handle?.slice(0, 24)}…`,
+    ren);
+
+  // 4) 三项关键语义
+  const lcAfter = await rpcLookup("c");
+  check("改名后 LOOKUP c 的句柄 == 旧 b 源句柄（源句柄在目标名下）",
+    lcAfter.ok && lcAfter.entry.fh === fhB,
+    `lookup(c).fh=${lcAfter.entry?.fh?.slice(0, 24)}… vs fh_b=${fhB.slice(0, 24)}…`);
+  const readSourceAfter = await rpcRead(fhB);
+  const sourceKept = readSourceAfter.ok && readSourceAfter.resolved_name === "c"
+    && readSourceAfter.text_utf8 === textB;
+  check("源句柄 READ 解析到 c 且正文与改名前逐字一致（B-ORIGINAL）", sourceKept,
+    `resolved_name=${readSourceAfter.resolved_name}；正文逐字一致=${readSourceAfter.text_utf8 === textB}；` +
+    `含标记=${(readSourceAfter.text_utf8 || "").includes(SC.old_b_marker)}`);
+  const readOldTarget = await rpcRead(fhC);
+  const staleOk = readOldTarget.ok === false && readOldTarget.status === 70;
+  check("原目标 c 的旧句柄 READ → NFS3ERR_STALE(70)", staleOk,
+    readOldTarget.ok ? `意外成功解析到 ${readOldTarget.resolved_name}`
+      : `${readOldTarget.status_name}(${readOldTarget.status})：${readOldTarget.error}`);
+  const cont = await rpcReadDirPlus(oldCursorReq);
+  const badCookie = cont.ok === false && cont.status === 10003;
+  check("旧 strict 成对游标续读 → NFS3ERR_BAD_COOKIE(10003)", badCookie,
+    cont.ok ? `意外成功：[${(cont.entries || []).map((e) => e.name).join(",")}]`
+      : `${cont.status_name}(${cont.status})：${cont.error}`);
+  const st = await api("/api/state");
+  const liveNames = st.entries.map((e) => e.name);
+  check("覆盖后实时目录恰为 [a, c, d]（b 名消失，c 指向 b 的 inode）",
+    JSON.stringify(liveNames) === JSON.stringify(["a", "c", "d"]),
+    `实际 [${liveNames.join(", ")}]；当前代际 gen=${st.dir_version}`);
+  addTlStep(tl, "步骤 4 · 成功覆盖后的句柄 / 游标 / 目录核对", staleOk && badCookie && sourceKept ? "ok" : "bad",
+    `源句柄 → c 读源正文：${sourceKept}；原 c 句柄 → STALE：${staleOk}；旧游标 → BAD_COOKIE：${badCookie}\n` +
+    `实时目录 [${liveNames.join(", ")}]`,
+    { source_handle_read: readSourceAfter, old_target_handle_read: readOldTarget, old_cursor_continue: cont, live_names: liveNames });
+
+  const pass = checks.every((c) => c.ok);
+  addConclusion(tl, pass,
+    `覆盖改名专项：${checks.filter((c) => c.ok).length}/${checks.length} 项核对通过` +
+    (pass ? "（409 闸门 → 事务覆盖 → 源句柄读源正文 → 旧目标 STALE → 旧游标 BAD_COOKIE）" : "，存在失败项，见上方红行"));
+  return { pass, checks };
+}
+
 /* ------------------------------------------------------------- wiring */
 function init() {
   $("create-content").value = SC.new_b_content;
@@ -484,12 +624,76 @@ function init() {
   });
   $("read-fh").addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); $("btn-read-fh").click(); } });
 
+  function renderRenameFeedback(kind, title, detailObj) {
+    const box = $("rename-feedback");
+    box.innerHTML = "";
+    const div = document.createElement("div");
+    div.className = `fb-box ${kind}`;
+    const strong = document.createElement("strong");
+    strong.textContent = title;
+    div.appendChild(strong);
+    if (detailObj != null) {
+      const pre = document.createElement("pre");
+      pre.textContent = typeof detailObj === "string" ? detailObj : JSON.stringify(detailObj, null, 2);
+      div.appendChild(pre);
+    }
+    box.appendChild(div);
+  }
+
   $("form-rename").addEventListener("submit", async (e) => {
     e.preventDefault();
+    const payload = {
+      src: $("rename-src").value.trim(),
+      dst: $("rename-dst").value.trim(),
+      overwrite: $("rename-overwrite").checked,
+    };
+    renderRenameFeedback("warn",
+      `正在执行 RENAME ${payload.src} → ${payload.dst}（overwrite=${payload.overwrite}）…`);
     try {
-      const r = await api("/api/ops/rename", { method: "POST", body: { src: $("rename-src").value, dst: $("rename-dst").value } });
-      toast(r.message, "ok"); refreshState();
-    } catch (err) { toast(err.message, "err"); }
+      const r = await api("/api/ops/rename", { method: "POST", body: payload });
+      toast(r.message, "ok");
+      if (r.overwrite && r.replaced_target) {
+        renderRenameFeedback("ok",
+          `✅ 覆盖改名成功：${r.src} → ${r.dst} · 目录代际 gen=${r.dir_version}`,
+          {
+            handle_unchanged: r.handle_unchanged,
+            source_handle_under_target: r.old_handle,
+            replaced_target: r.replaced_target,
+            transaction_id: r.op_id,
+            dir_version: r.dir_version,
+          });
+      } else {
+        renderRenameFeedback("ok",
+          `✅ 改名成功：${r.src} → ${r.dst} · 句柄不变 · gen=${r.dir_version}`, r);
+      }
+      refreshState();
+    } catch (err) {
+      const data = err.data || {};
+      if (data.rolled_back) {
+        renderRenameFeedback("err",
+          `❌ 目录代际写盘失败（HTTP ${err.status || 500}），事务已回滚：两份文件保持原名/句柄/正文`,
+          data);
+        toast("改名失败但已自动回滚，b/c 均未受损", "err");
+      } else if (data.overwrite_required) {
+        renderRenameFeedback("warn",
+          "⚠️ 目标已存在，且未勾选「明确允许覆盖」→ 409 NFS3ERR_EXIST；目录未做任何改动",
+          data);
+        toast("目标已存在：请勾选改名表单里的覆盖选项后再执行", "err");
+        $("rename-overwrite").focus();
+      } else if (err instanceof TypeError || /fetch|network|failed to fetch|load failed|网络/i.test(err.message)) {
+        renderRenameFeedback("err",
+          "💥 连接中断：服务很可能在事务中途退出（崩溃注入），且客户端没有收到回包。",
+          { hint: "服务/容器会由重启策略拉起，启动时按事务日志收敛；可点右侧「等待服务恢复并刷新」" });
+        toast("连接中断，正在等待服务重启恢复…", "err");
+        waitForHealth(60000)
+          .then(() => { toast("服务已恢复，rename 事务已收敛", "ok"); refreshState(); refreshFaults(); })
+          .catch(() => toast("等待服务恢复超时，请手动 docker compose restart web", "err"));
+      } else {
+        renderRenameFeedback("err", `❌ 改名失败：${err.message}`, data || null);
+        toast(err.message, "err");
+      }
+      refreshState();
+    }
   });
   $("form-create").addEventListener("submit", async (e) => {
     e.preventDefault();
@@ -534,7 +738,67 @@ function init() {
     finally { setScenarioButtonsBusy(false); refreshState(); }
   });
 
+  const btnOverwrite = $("btn-run-overwrite");
+  btnOverwrite.addEventListener("click", async () => {
+    const tl = $("timeline");
+    tl.innerHTML = "";
+    try {
+      btnOverwrite.disabled = true;
+      btnOverwrite.textContent = "覆盖专项执行中…";
+      await runOverwriteRound(tl);
+    } catch (e) {
+      addTlStep(tl, "覆盖改名专项执行异常", "bad", e.stack || String(e));
+    } finally {
+      btnOverwrite.disabled = false;
+      btnOverwrite.textContent = "🧪 执行覆盖改名专项核对";
+      refreshState();
+      refreshFaults();
+    }
+  });
+
+  /* 故障注入 / 重启恢复面板 */
+  $("btn-fault-refresh").addEventListener("click", refreshFaults);
+  $("btn-arm-meta-fail").addEventListener("click", async () => {
+    try {
+      await api("/api/debug/faults", { method: "POST", body: { meta_write_fail_once: true } });
+      toast("已武装：下一次 rename 的代际写盘将失败，服务会自动回滚", "err");
+      refreshFaults();
+    } catch (e) { toast(e.message, "err"); }
+  });
+  $("btn-arm-crash").addEventListener("click", async () => {
+    const point = $("crash-point").value;
+    try {
+      await api("/api/debug/faults", { method: "POST", body: { crash: point } });
+      toast(`已武装崩溃点 ${point}：随后在改名表单执行 b→c 并勾选覆盖，服务将退出且无回包`, "err");
+      refreshFaults();
+    } catch (e) { toast(e.message, "err"); }
+  });
+  $("btn-fault-clear").addEventListener("click", async () => {
+    try {
+      await api("/api/debug/faults", { method: "POST", body: { clear: true } });
+      toast("已解除全部故障武装", "ok");
+      refreshFaults();
+    } catch (e) { toast(e.message, "err"); }
+  });
+  $("btn-wait-health").addEventListener("click", async (ev) => {
+    const btn = ev.currentTarget;
+    btn.disabled = true;
+    btn.textContent = "等待中…";
+    try {
+      const h = await waitForHealth(60000);
+      toast(`服务已恢复（gen=${h.dir_version}）`, "ok");
+      await refreshState();
+      await refreshFaults();
+    } catch (e) {
+      toast(`等待恢复失败：${e.message}（可执行 docker compose restart web）`, "err");
+    } finally {
+      btn.disabled = false;
+      btn.textContent = "等待服务恢复并刷新";
+    }
+  });
+
   refreshState();
+  refreshFaults();
   pollTimer = setInterval(refreshState, 3000);
 }
 
