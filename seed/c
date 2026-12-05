@@ -1,0 +1,4 @@
+C-CONTENT-v1
+样例文件 c 的正文：按文件名排序位于第 3 位。
+首页返回 a、b 且 next_cookie=2；用成对的 cookie=2 + cookieverf
+续读时，c 是返回的第一条，与 d 同属第二页。

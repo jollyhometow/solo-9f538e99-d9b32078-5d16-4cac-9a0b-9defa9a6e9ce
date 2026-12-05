@@ -1,0 +1,6 @@
+B-ORIGINAL-MARKER-旧句柄-7f3a9c
+这是样例 b 在改名之前的原始正文（inode 内容）。
+流程：先读首页拿到 b 的句柄 fh_b_old；随后把 b 改名为 0-b
+（rename 只改目录项，inode 与句柄不变）；再在旧名字 b 上新建
+一个内容不同的文件（全新 inode、全新句柄）。
+之后凭 fh_b_old 执行 READ，必须读到本正文——它现在的目录名是 0-b。

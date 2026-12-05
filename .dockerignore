@@ -1,0 +1,11 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.git/
+.gitignore
+.runtime/
+data/
+*.log
+docs/实测记录.md
+.claude/

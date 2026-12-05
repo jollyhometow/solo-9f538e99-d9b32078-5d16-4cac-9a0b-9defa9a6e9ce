@@ -1,0 +1,182 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>NFSv3 READDIRPLUS 分批扫描演练台</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+<header class="topbar">
+  <div class="brand">
+    <span class="logo">📂</span>
+    <div>
+      <h1>NFSv3 READDIRPLUS 分批扫描 · 本地演练台</h1>
+      <p class="sub">Flask 模拟 RFC 1813 语义：文件名排序分页 · 成对 cookie + cookieverf 续读 · 改名/复用后旧句柄读原文件 · BAD_COOKIE 重扫 vs 快照一致续读</p>
+    </div>
+  </div>
+  <div class="health" id="health-badge">
+    <span class="dot"></span><span id="health-text">连接中…</span>
+  </div>
+</header>
+
+<main class="layout">
+  <!-- ===================== 左列：扫描控制台 ===================== -->
+  <section class="card span-2" id="scan-card">
+    <div class="card-head">
+      <h2>① 分页扫描（READDIRPLUS）</h2>
+      <div class="policy-switch" role="radiogroup" aria-label="游标策略">
+        <label class="radio">
+          <input type="radio" name="policy" value="strict" checked>
+          <span>严格代际校验<small>目录变 → NFS3ERR_BAD_COOKIE，客户端重扫</small></span>
+        </label>
+        <label class="radio">
+          <input type="radio" name="policy" value="snapshot">
+          <span>快照一致扫描<small>旧游标继续同一版原列表（一次扫描同一版本）</small></span>
+        </label>
+      </div>
+    </div>
+
+    <div class="toolbar">
+      <label class="inline">每页条数
+        <select id="page-size">
+          <option value="2" selected>2（场景规定）</option>
+          <option value="1">1</option>
+          <option value="4">4</option>
+        </select>
+      </label>
+      <button class="btn primary" id="btn-start">▶ 开始 / 回到首页（cookie=0）</button>
+      <button class="btn" id="btn-prev" disabled>← 上一页</button>
+      <button class="btn" id="btn-next" disabled>下一页 →</button>
+      <button class="btn ghost" id="btn-reset-scan">清空游标显示</button>
+      <span class="page-indicator" id="page-indicator">尚未扫描</span>
+    </div>
+
+    <div class="cursor-bar" id="cursor-bar">
+      <div class="cursor-item"><label>本次请求 cookie</label><code id="cur-cookie">—</code></div>
+      <div class="cursor-item wide"><label>cookieverf（8 字节 opaque）</label><code id="cur-verf">—</code></div>
+      <div class="cursor-item"><label>verifier 模式</label><code id="cur-mode">—</code></div>
+      <div class="cursor-item"><label>目录代际</label><code id="cur-version">—</code></div>
+    </div>
+
+    <div class="table-wrap">
+      <table class="entries">
+        <thead>
+          <tr>
+            <th class="col-cookie">cookie</th>
+            <th class="col-name">文件名</th>
+            <th class="col-id">fileid (inode)</th>
+            <th class="col-fh">文件句柄 nfs_fh3（hex）</th>
+            <th class="col-size">大小</th>
+            <th class="col-op">READ</th>
+          </tr>
+        </thead>
+        <tbody id="entries-body">
+          <tr class="placeholder"><td colspan="6">点击「开始 / 回到首页」发起第一次 READDIRPLUS（样例 a、b、c、d，每页 2 条）。</td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <div class="raw-grid">
+      <details open>
+        <summary>最近一次 RPC 请求（JSON）</summary>
+        <pre id="raw-request" class="raw">// 尚无请求</pre>
+      </details>
+      <details open>
+        <summary>最近一次 NFS 回复（JSON，含 status / cookieverf / eof / next_cookie）</summary>
+        <pre id="raw-response" class="raw">// 尚无响应</pre>
+      </details>
+    </div>
+  </section>
+
+  <!-- ===================== 右列：变更 + 句柄读取 ===================== -->
+  <section class="card">
+    <div class="card-head"><h2>② 目录变更操作</h2></div>
+    <p class="hint">所有操作都作用于服务器上的真实导出目录（Docker 命名卷 / 本地 <code>.runtime/export</code>）。</p>
+
+    <form id="form-rename" class="op-form">
+      <h3>改名 RENAME（b → 0-b）</h3>
+      <div class="form-row">
+        <input id="rename-src" value="b" required>
+        <span class="arrow">→</span>
+        <input id="rename-dst" value="0-b" required>
+        <button class="btn warn" type="submit">执行改名</button>
+      </div>
+      <p class="hint">rename 只改目录项：inode、fileid、文件句柄不变，目录代际 +1。</p>
+    </form>
+
+    <form id="form-create" class="op-form">
+      <h3>在旧名上新建 CREATE（新 b，不同正文）</h3>
+      <div class="form-row">
+        <input id="create-name" value="b" required>
+        <button class="btn warn" type="submit">新建（O_EXCL）</button>
+      </div>
+      <textarea id="create-content" rows="4"></textarea>
+      <p class="hint">旧名 b 已空出；新建产生<strong>全新 inode / 全新句柄</strong>，与旧 b 句柄无关。</p>
+    </form>
+
+    <form id="form-write" class="op-form">
+      <h3>覆盖写入已有文件 WRITE（同 inode）</h3>
+      <div class="form-row">
+        <input id="write-name" value="a" required>
+        <button class="btn" type="submit">覆盖写入</button>
+      </div>
+      <textarea id="write-content" rows="2" placeholder="写入内容（UTF-8）"></textarea>
+    </form>
+
+    <div class="form-row">
+      <button class="btn danger" id="btn-reset">↺ 重置为 a/b/c/d 样例</button>
+    </div>
+
+    <div class="scenario-box">
+      <h3>🎬 规定场景一键演练</h3>
+      <p class="hint">读首页 → 记录 b 旧句柄与正文 → b 改名 0-b → 新建 b（新内容）→ 用旧 cookie+verf 续读 → 打开 b 旧句柄。</p>
+      <div class="form-row">
+        <button class="btn primary" id="btn-run-selected">按当前策略执行</button>
+        <button class="btn success" id="btn-run-dual">双策略对照（严格 + 快照）</button>
+      </div>
+      <div id="timeline" class="timeline"></div>
+    </div>
+  </section>
+
+  <section class="card">
+    <div class="card-head"><h2>③ 凭句柄读文件（NFS READ）</h2></div>
+    <div class="form-row">
+      <input id="read-fh" placeholder="粘贴 nfs_fh3 hex，或点击上表「读正文」">
+      <button class="btn primary" id="btn-read-fh">READ</button>
+    </div>
+    <div id="reader-result" class="reader">
+      <p class="hint">读取成功后会显示句柄解析到的<strong>当前目录名</strong>与正文——旧 b 句柄应解析到 <code>0-b</code> 并返回原始正文。</p>
+    </div>
+  </section>
+
+  <section class="card">
+    <div class="card-head"><h2>④ 目录版本 / 快照 / 事件</h2>
+      <button class="btn ghost small" id="btn-refresh-state">刷新</button>
+    </div>
+    <div class="state-grid">
+      <div>
+        <h3>当前目录项（文件名字典序）</h3>
+        <table class="mini-table">
+          <thead><tr><th>name</th><th>fileid</th><th>cookie</th><th>size</th></tr></thead>
+          <tbody id="live-body"><tr><td colspan="4" class="placeholder">加载中…</td></tr></tbody>
+        </table>
+      </div>
+      <div>
+        <h3>冻结中的扫描快照</h3>
+        <div id="snap-list" class="snap-list"><p class="hint">暂无快照（选择「快照一致扫描」并开始后出现）。</p></div>
+      </div>
+    </div>
+    <h3>操作事件流</h3>
+    <ul id="event-list" class="event-list"><li class="hint">加载中…</li></ul>
+  </section>
+</main>
+
+<footer class="footer">
+  <p>启动：<code>docker compose up --build</code> → http://localhost:8000 ｜ 无头实测：<code>python3 scripts/run_scenario.py</code> ｜ 文档：<code>docs/实现说明.md</code>、<code>docs/实测记录.md</code></p>
+</footer>
+
+<script id="boot-config" type="application/json">{{ config_json | tojson }}</script>
+<script src="{{ url_for('static', filename='app.js') }}"></script>
+</body>
+</html>

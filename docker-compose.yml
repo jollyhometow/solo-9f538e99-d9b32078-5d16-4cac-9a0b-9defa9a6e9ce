@@ -1,0 +1,35 @@
+# NFSv3 READDIRPLUS 本地演练 —— Docker Compose 启动
+# 用法：docker compose up --build
+# 网页：http://localhost:8000
+# 无头场景脚本（容器内）：docker compose exec web python scripts/run_scenario.py
+# 无头场景脚本（宿主机，仅需 Python3 标准库）：python3 scripts/run_scenario.py
+services:
+  web:
+    build: .
+    image: nfs-readdirplus-drill:latest
+    container_name: nfs-readdirplus-drill
+    restart: unless-stopped
+    ports:
+      - "8000:8000"
+    volumes:
+      # 样例目录与游标状态持久化到命名卷；容器重建后改名/新建结果仍在
+      - nfs-drill-data:/data
+    environment:
+      NFS_EXPORT_DIR: /data/export
+      NFS_STATE_DIR: /data/state
+      NFS_SEED_DIR: /app/seed
+      # 网页首次“开始扫描”默认采用的游标策略：
+      #   strict   严格代际校验，目录变化后续读返回 NFS3ERR_BAD_COOKIE(10003)
+      #   snapshot 快照一致扫描，旧 cookie+verifier 继续取同一版原列表
+      NFS_SCAN_POLICY: strict
+      NFS_PAGE_SIZE: "2"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/health', timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      start_period: 5s
+      retries: 5
+
+volumes:
+  nfs-drill-data:
+    name: nfs-readdirplus-drill-data
